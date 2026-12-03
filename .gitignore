@@ -1,0 +1,15 @@
+# Downloaded runtime artifacts and virtualenv (large / machine-specific)
+assets/
+.venv/
+__pycache__/
+*.py[cod]
+
+# LaTeX build intermediates
+report/*.aux
+report/*.log
+report/*.out
+report/*.xdv
+
+# Editor / OS noise
+*.swp
+.DS_Store

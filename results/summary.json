@@ -1,0 +1,30 @@
+{
+  "docker": {
+    "n": 20,
+    "min_ms": 102.65835100017284,
+    "median_ms": 109.12060450027639,
+    "p95_ms": 115.18049245009934,
+    "mean_ms": 108.96989605012095,
+    "std_ms": 4.4258341260230525,
+    "max_ms": 116.3153900006364,
+    "runtime": "docker",
+    "instances": 5,
+    "daemon_rss_mib": 106.25,
+    "per_instance_rss_mib": 16.2140625,
+    "total_rss_mib": 187.3203125
+  },
+  "firecracker": {
+    "n": 20,
+    "min_ms": 214.92564100026357,
+    "median_ms": 217.29510700015453,
+    "p95_ms": 222.14717424967603,
+    "mean_ms": 218.44511785020586,
+    "std_ms": 5.289361881243551,
+    "max_ms": 239.85369700039882,
+    "runtime": "firecracker",
+    "instances": 5,
+    "daemon_rss_mib": 0.0,
+    "per_instance_rss_mib": 35.9765625,
+    "total_rss_mib": 179.8828125
+  }
+}

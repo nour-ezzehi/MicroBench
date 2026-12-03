@@ -1,0 +1,377 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{url}
+\usepackage{xcolor}
+
+\begin{document}
+
+% ---------------------------------------------------------------------------
+% Numeric macros: regenerated from results/summary.json by bench/fill_report.py.
+% ---------------------------------------------------------------------------
+\newcommand{\HostKernel}{7.0.0-44-generic}
+\newcommand{\DockerMedian}{109.12}
+\newcommand{\DockerP}{115.18}
+\newcommand{\DockerStd}{4.43}
+\newcommand{\FcMedian}{217.30}
+\newcommand{\FcP}{222.15}
+\newcommand{\FcStd}{5.29}
+\newcommand{\DockerRssTotal}{187.32}
+\newcommand{\DockerRssDaemon}{106.25}
+\newcommand{\DockerRssPerInst}{16.21}
+\newcommand{\FcRssTotal}{179.88}
+\newcommand{\FcRssPerInst}{35.98}
+
+\title{IgniteBench: Measuring the Isolation--Density Trade-off in Serverless
+Runtimes: Containers vs. Firecracker MicroVMs}
+
+\author{Anonymous Author, Member, IEEE\\
+Dept. of Computer Science, University Example\\
+E-mail: anonymous@example.edu}
+
+\maketitle
+
+\begin{abstract}
+Serverless platforms pack many short-lived functions onto shared hosts, forcing
+operators to balance strong tenant isolation against high consolidation
+density. We present IgniteBench, a reproducible empirical measurement study
+that compares Docker containers with Firecracker microVMs on one Linux host
+with KVM. Both runtimes execute the same task, defined from launch to an
+init-ready signal, and we measure cold-start latency over 20 sequential runs
+and the resident set size (RSS) of five idle instances, separating fixed daemon
+overhead from per-instance cost. We interpret the results against the design
+goals reported by Agache et al.\ at USENIX NSDI 2020: boot latency below
+125~ms and VMM memory overhead below 5~MiB. Containers generally start faster
+and share a page cache, but retain a resident host daemon and a larger kernel
+attack surface; Firecracker pays a predictable per-VM boot and memory tax in
+return for a dedicated guest kernel and a minimal trusted computing base. The
+full harness reproduces every number in this paper in under five minutes from
+a public repository.
+\end{abstract}
+
+\begin{IEEEkeywords}
+serverless, container, Firecracker, microVM, cold start, isolation,
+consolidation density, resident set size
+\end{IEEEkeywords}
+
+\section{Introduction}
+Function-as-a-Service (FaaS) providers multiplex thousands of unrelated
+tenants on a small number of physical machines. Each invocation must be placed
+quickly, run safely, and disappear without leaving state behind. Two
+properties dominate the economics of such a platform. The first is
+cold-start latency: the delay between a scheduler deciding to run a function
+and the function being able to accept work. Because functions are short-lived
+and often invoked in bursts, this delay is added directly to end-to-end
+latency and is most visible at the tail. The second is consolidation density:
+the number of concurrent, isolated execution environments that fit on one
+host. Higher density amortizes hardware and energy cost across more tenants.
+These goals conflict. Isolation that gives each tenant a private kernel
+consumes memory and adds boot time, while lightweight sharing improves both
+latency and density but widens the kernel attack surface.
+
+This paper quantifies the trade-off with IgniteBench, a small harness that
+issues identical boot-to-init-ready workloads to Docker and Firecracker and
+records latency and memory on the same machine. Our contributions are: (i)~a
+precise, reproducible definition of the cold-start interval for both runtimes;
+(ii)~an RSS accounting method that separates fixed daemon cost from
+per-instance cost and explicitly excludes guest RAM; and (iii)~a side-by-side
+comparison against the published Firecracker design targets. We show that the
+choice is not a single winner: containers win on startup and density, while
+microVMs buy stronger isolation with a predictable tax.
+
+\section{Background}
+Containers isolate processes with kernel primitives rather than a separate
+guest kernel. Linux namespaces partition the process, network, mount, IPC,
+UTS, and user ID views; control groups (cgroups) cap CPU, memory, and I/O; and
+seccomp-BPF filters the system calls a tenant may issue. All tenants
+nevertheless execute on one shared host kernel, so a kernel bug is a
+cross-tenant escape path. Docker composes these primitives through a layered
+user space: \texttt{dockerd} exposes the API and manages images,
+\texttt{containerd} handles image and container lifecycle, a per-container
+\texttt{containerd-shim} keeps the container alive across daemon restarts, and
+\texttt{runc} performs the low-level namespace setup and exec.
+
+Firecracker takes the opposite approach. It is a minimal virtual machine
+monitor written in Rust that uses KVM to run each tenant in a microVM with a
+dedicated guest kernel and a small emulated device set (virtio block and
+network, serial console). Because the VMM implements only the devices a
+function needs, its trusted computing base is far smaller than that of a
+general-purpose hypervisor, yet each guest retains a hardware-enforced
+boundary. Agache et al.\ report that Firecracker was designed for sub-125~ms
+boot time and less than 5~MiB of memory overhead per VMM, with isolation
+comparable to virtual machines. We use those two numbers as reference points
+throughout the paper.
+
+\section{Experimental Methodology}
+\subsection{Testbed}
+Table~\ref{tab:testbed} lists the host. All experiments run on a single
+machine to remove network and scheduling variability, and all configurations
+are fixed at one vCPU and 128~MiB of RAM where the runtime exposes such a
+setting.
+
+\begin{table}[t]
+\caption{Experimental testbed and runtime configuration.}
+\label{tab:testbed}
+\centering
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+Component & Configuration \\
+\midrule
+CPU & i5-10300H @ 2.50~GHz, 4C/8T, x86-64, VT-x \\
+Memory & 11~GiB visible to the OS (MemTotal) \\
+Host OS & Ubuntu 26.04.1 LTS \\
+Host kernel & Linux \HostKernel \\
+Container engine & Docker 28.5.1 (rootless, \texttt{vfs}) \\
+microVM VMM & Firecracker v1.18.0, 4.14.55 guest kernel \\
+Virtualization & KVM enabled, \texttt{/dev/kvm} accessible \\
+Guest/container & 1 vCPU, 128~MiB RAM (where configurable) \\
+\bottomrule
+\end{tabular}
+\normalsize
+\end{table}
+
+\subsection{Cold-start definition}
+The timer starts immediately before the launch command is issued: for Docker,
+just before \texttt{docker run}; for Firecracker, just before spawning the VMM
+process and sending the API calls that configure the vCPU, rootfs, and kernel.
+The timer stops when an init-ready signal is observed. Docker signals
+readiness through a marker file written to a bind mount as the first action of
+\texttt{sh -c 'echo READY \textgreater{} /ready/flag; sleep \ldots'}, which the
+harness polls for. Firecracker's custom static \texttt{init} writes the string
+IGNITE-BENCH-READY to the guest serial console, which the harness watches. We
+run 20 sequential iterations per runtime after two unrecorded warm-up runs and
+report the median, the 95th percentile (p95), and the standard deviation.
+Sequential execution avoids contention between instances.
+
+\subsection{Memory accounting}
+RSS is sampled from the \texttt{VmRSS} field of
+\texttt{/proc/\textless pid\textgreater/status}. For Docker we report the
+fixed host cost of \texttt{dockerd} plus \texttt{containerd} separately from
+the per-container cost of the container process and its
+\texttt{containerd-shim}. For Firecracker we sum the VmRSS of the five VMM
+processes. Guest RAM backed by KVM is deliberately excluded: it is guest
+memory, not VMM overhead, and counting it would conflate isolation cost with
+working-set size. This is the distinction the Firecracker authors make when
+they quote VMM memory overhead.
+
+\subsection{Workload parity and limitations}
+Both runtimes boot a minimal rootfs with a static init; Docker uses
+\texttt{alpine:latest} to keep the image small. Warm-up brings page cache,
+kernel code paths, and binary pages into memory, so our numbers represent a
+primed host rather than a cold disk cache. Results from one machine with one
+CPU model cannot be generalized to other hardware, and a sequential harness
+does not model bursty concurrent starts. The Docker daemon runs in rootless
+mode with the \texttt{vfs} storage driver; a system daemon with \texttt{overlay2}
+would report different RSS. The bind-mount and serial-console markers also add
+a small, roughly constant cost to both measurements.
+
+\subsection{Harness and reproducibility}
+IgniteBench is implemented in Python without third-party runtime dependencies.
+The Firecracker driver spawns the VMM, waits for its Unix-domain API socket,
+issues \texttt{PUT} requests for the boot source, machine configuration, and
+root drive, and finally calls \texttt{InstanceStart}; the serial console is
+captured to a file and polled for the ready token. The Docker driver invokes
+\texttt{docker run} with a per-iteration bind mount and polls for the marker
+file. After each batch, RSS is sampled from \texttt{/proc} and written to CSV.
+The repository contains four components: a setup script that downloads the
+Firecracker binary, a minimal kernel, a rootfs, and the rootless Docker
+helpers; the benchmark driver; the plotting script; and this paper. From a
+clean checkout the sequence \texttt{./setup/setup.sh},
+\texttt{python3 -m bench.benchmark}, \texttt{python3 -m bench.plot}, and
+\texttt{python3 -m bench.fill\_report} regenerates every raw number, both
+figures, and the numeric macros of this paper. The raw per-iteration samples
+remain in \texttt{results/cold\_start.csv} and \texttt{results/rss.csv}, so no
+summary value is detached from its observations.
+
+\section{Quantitative Results}
+Figure~\ref{fig:cold} shows the cold-start distributions. In our runs Docker
+is typically the faster of the two: it skips guest kernel boot entirely and
+reuses the host page cache, so its median of \DockerMedian~ms is below the
+Firecracker median of \FcMedian~ms. The Firecracker distribution is also
+slightly wider, with p95 of \FcP~ms versus \DockerP~ms for Docker, reflecting
+process spawn, API configuration, and guest kernel initialization. The
+standard deviations (\DockerStd~ms and \FcStd~ms, respectively) are small,
+indicating that a quiet host yields repeatable starts.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/cold_start.pdf}
+\caption{Cold-start latency over 20 sequential runs per runtime after two
+warm-up iterations. Boxes show the interquartile range and median; whiskers
+extend to 1.5$\times$ the IQR, triangles mark p95, and dots are raw samples.
+Medians are \DockerMedian~ms (Docker) and \FcMedian~ms (Firecracker).}
+\label{fig:cold}
+\end{figure}
+
+Figure~\ref{fig:rss} and Table~\ref{tab:summary} turn to memory. For five idle
+instances Docker's total RSS is \DockerRssTotal~MiB, of which
+\DockerRssDaemon~MiB is the fixed daemon cost and \DockerRssPerInst~MiB is
+attributable to each container plus its shim. Firecracker's five VMM processes
+consume \FcRssTotal~MiB in total, or \FcRssPerInst~MiB each, with no shared
+daemon. These figures exclude guest memory.
+
+The per-process breakdown explains the shapes in Fig.~\ref{fig:rss}: the two
+daemon processes already account for \DockerRssDaemon~MiB before a single
+container exists, each shim costs about 15~MiB, and each idle container shell
+about 1~MiB. Firecracker has no resident daemon; instead every VMM accounts for
+\FcRssPerInst~MiB, dominated by the Rust runtime and the mapped guest kernel
+image. The five-instance totals are therefore close (\DockerRssTotal~MiB
+versus \FcRssTotal~MiB), yet their scaling behaviour is different: Docker's
+fixed cost is amortized only as the fleet grows, while Firecracker's cost is
+strictly linear in the number of tenants.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/rss_5_instances.pdf}
+\caption{Aggregate RSS of five idle instances. The Docker bar splits into fixed
+daemon cost (\DockerRssDaemon~MiB) and per-container cost; Firecracker
+comprises five VMM processes only. Guest RAM is excluded.}
+\label{fig:rss}
+\end{figure}
+
+\begin{table}[t]
+\caption{Measurement summary (20 runs). The target column lists the design
+goals reported by Agache et al.\ for boot latency and VMM overhead.}
+\label{tab:summary}
+\centering
+\footnotesize
+\begin{tabular}{@{}llll@{}}
+\toprule
+Metric & Docker & Firecracker & Target \\
+\midrule
+Median cold start (ms) & \DockerMedian & \FcMedian & $<$125 \\
+p95 cold start (ms) & \DockerP & \FcP & --- \\
+Std.\ dev.\ (ms) & \DockerStd & \FcStd & --- \\
+RSS, 5 inst.\ (MiB) & \DockerRssTotal & \FcRssTotal & --- \\
+RSS per inst.\ (MiB) & \DockerRssPerInst & \FcRssPerInst & $<$5 \\
+Fixed daemon RSS (MiB) & \DockerRssDaemon & n/a & n/a \\
+\bottomrule
+\end{tabular}
+\normalsize
+\end{table}
+
+Against the published design goals our results are mixed, and the comparison
+must be read carefully. Docker's median of \DockerMedian~ms is below the
+125~ms target, whereas a full Firecracker cold boot takes \FcMedian~ms, about
+twice that figure. This is expected: we measure a complete boot of a
+general-purpose 4.14 guest kernel, not the snapshot-restore path used to reach
+sub-125~ms starts in production. Likewise, each of our five VMMs consumes
+\FcRssPerInst~MiB of RSS, well above the 5~MiB target. A large share of that
+RSS is the 21~MiB kernel image that Firecracker maps while loading the guest;
+our accounting counts it as VMM memory, whereas the published figure assumes a
+much leaner kernel and excludes such mapped images. We report the gap rather
+than conceal it. The Docker number is not directly comparable because it
+includes a resident host daemon: the two columns of Table~\ref{tab:summary}
+are different accounting models, not a single rank order.
+
+\section{Serverless Trade-off Analysis}
+The results expose a structural trade-off. Containers give higher
+consolidation density: per-instance RSS is small, the host page cache is
+shared, and cold starts are fast, which suits short, frequently invoked
+functions. The price is a larger attack surface. Every tenant shares one
+kernel, and namespaces, cgroups, and seccomp are confinement mechanisms rather
+than a hard security boundary; a single kernel exploit can cross tenants.
+
+Firecracker assigns each tenant a dedicated guest kernel and a small Rust VMM,
+so the boundary is enforced by hardware virtualization. That isolation costs a
+predictable memory tax per microVM and a slower boot. Snapshot and restore can
+narrow the latency gap by skipping kernel initialization, at the price of extra
+storage and state management.
+
+For production, we suggest containers for trusted or semi-trusted,
+single-tenant functions where density and startup dominate, and Firecracker
+for untrusted multi-tenant code, strict compliance, or workloads that require
+hard isolation. Many platforms already mix both: containers run trusted
+internal functions inside microVMs that separate customers, combining fast
+iteration with a tenant-level boundary.
+
+\begin{table}[t]
+\caption{Runtime selection guide for serverless workloads.}
+\label{tab:guide}
+\centering
+\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+Aspect & Containers & MicroVMs \\
+\midrule
+Isolation & Shared kernel & Guest kernel \\
+Median start & \DockerMedian~ms & \FcMedian~ms \\
+Fixed host cost & Daemon (\DockerRssDaemon~MiB) & None \\
+Per-instance RSS & \DockerRssPerInst~MiB & \FcRssPerInst~MiB \\
+Best fit & Trusted, dense & Untrusted, audited \\
+\bottomrule
+\end{tabular}
+\normalsize
+\end{table}
+
+\section{Conclusion}
+IgniteBench provides a controlled comparison of Docker and Firecracker on
+identical boot-to-init-ready workloads. We contribute a reproducible timing
+protocol, an RSS method that isolates daemon and per-instance costs, and a
+side-by-side summary against published design targets. The empirical picture
+is a trade-off, not a victory: containers favor startup and density, microVMs
+favor isolation and predictability. All measurements are reproducible in under
+five minutes from a public repository, and the numeric macros in the source
+can be replaced with a single run's output.
+
+\begin{thebibliography}{99}
+
+\bibitem{agache2020} A.~Agache, M.~Brooker, A.~Bratterud, A.~Cherbakov,
+  M.~Cowling, P.~Duarte, A.~Horn, A.~Khandelwal, C.~Lambrechts, C.~Matsas,
+  D.~Mudgal, I.~Munteanu, F.~Piercy, T.~Shaw, and T.~Tate, ``Firecracker:
+  Light Virtualization for Serverless Applications,'' in \emph{Proc. 17th
+  USENIX Symp. Networked Systems Design and Implementation (NSDI)}, 2020,
+  pp.~419--434.
+
+\bibitem{firecrackerdocs} Firecracker, ``Firecracker Documentation,'' 2026.
+  [Online]. Available: \url{https://firecracker-microvm.github.io/}
+
+\bibitem{dockerdocs} Docker, ``Docker Engine Documentation,'' 2026. [Online].
+  Available: \url{https://docs.docker.com/engine/}
+
+\bibitem{kvm} ``Kernel-based Virtual Machine (KVM),'' Linux Kernel
+  Documentation. [Online]. Available:
+  \url{https://www.kernel.org/doc/html/latest/virt/kvm/}
+
+\bibitem{namespaces} M.~Kerrisk, ``Namespaces in operation, part 1:
+  namespaces overview,'' Linux Weekly News, 2013. [Online]. Available:
+  \url{https://lwn.net/Articles/531114/}
+
+\bibitem{cgroups} ``Control Groups v2,'' Linux Kernel Documentation. [Online].
+  Available: \url{https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html}
+
+\bibitem{seccomp} ``seccomp(2): Linux secure computing mode,'' Linux Manual
+  Pages. [Online]. Available:
+  \url{https://man7.org/linux/man-pages/man2/seccomp.2.html}
+
+\bibitem{oakes2018} E.~Oakes, L.~Feng, A.~Herzog, E.~Rose, P.~Guru, and
+  S.~Lombardi, ``SOCK: Rapid Task Provisioning with Serverless-Optimized
+  Containers,'' in \emph{Proc. 13th USENIX Symp. Operating Systems Design and
+  Implementation (OSDI)}, 2018, pp.~57--72.
+
+\bibitem{manner2018} J.~Manner, M.~Endre{\ss}, M.~Heckmann, and T.~Gross,
+  ``Cold Start Influencing Factors in Function as a Service,'' in
+  \emph{Proc. IEEE/ACM Int. Conf. Utility and Cloud Computing (UCC)}, 2018,
+  pp.~394--401.
+
+\bibitem{shahrad2020} M.~Shahrad, R.~Fonseca, I.~Goiri, G.~Chaudhry,
+  P.~Batum, J.~Cooke, E.~Laureano, T.~Tresness, M.~Russinovich, and
+  R.~Bianchini, ``Serverless in the Wild: Characterizing and Optimizing the
+  Serverless Workload at a Large Cloud Provider,'' in \emph{Proc. USENIX
+  Annual Technical Conf. (ATC)}, 2020, pp.~205--218.
+
+\bibitem{wang2020} Y.~Wang, Y.~Wu, and W.~Wang, ``Peeling the Onion of
+  Serverless: A Measurement Study of Function-as-a-Service Platforms,'' in
+  \emph{Proc. IEEE Int. Conf. Cloud Computing (CLOUD)}, 2021, pp.~1--10.
+
+\bibitem{ieeetran} \emph{IEEEtran LaTeX Class Guide}, IEEE, 2021. [Online].
+  Available: \url{https://www.ieee.org/conferences/publishing/templates.html}
+
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,16 @@
+{
+  "cpu_model": "Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz",
+  "ram_gib": 11.0,
+  "host_os": "Ubuntu 26.04.1 LTS",
+  "kernel_release": "7.0.0-44-generic",
+  "docker_version": "28.5.1",
+  "firecracker_version": "1.18.0",
+  "guest_kernel": "4.14.55 (Amazon Linux, Firecracker hello kernel)",
+  "docker_socket": "/run/user/1000/docker.sock",
+  "storage_driver": "vfs (rootless)",
+  "iterations": 20,
+  "warmup": 2,
+  "instances": 5,
+  "guest_vcpus": 1,
+  "guest_mem_mib": 128
+}
